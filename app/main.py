@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -25,7 +26,19 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .dashboard import INDEX_HTML
 from .engine import DrillEngine
-from .models import DrillAccepted, DrillConfig, DrillResult
+from .mgmt import MgmtBusy, MgmtFabric
+from .models import (
+    DrillAccepted,
+    DrillConfig,
+    DrillResult,
+    MgmtArpQueryRequest,
+    MgmtArpQueryResult,
+    MgmtChangeRequest,
+    MgmtChangeResult,
+    MgmtEventOut,
+    MgmtPortOut,
+    MgmtResetResult,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -45,6 +58,20 @@ API_DESCRIPTION = """
   （`recovery_seconds_from_switch = 首个应答时刻 - 实际切换时刻`）；
 * 演练结束仍无应答则 `recovered=false`，结论为“**尚未恢复**”。
 
+## 管理口改址（tag: mgmt）
+
+同一管理 VLAN（`192.168.20.0/24`）内设两个样例管理口，初始 IPv4/MAC 各不相同：
+
+* `POST /api/mgmt/ports/{port_id}/change-address`：选一口填新地址，该口经本机 UDP
+  **实发 RFC 5227 ARP Probe**（SPA=0.0.0.0、TPA=新地址、以太网广播）；
+* 探测窗内继续应答**旧地址**；收到其他口以新地址为**发送方 IPv4** 的 ARP 帧即拒绝
+  改址并返回对方 `conflict_mac`，本口保留旧地址；
+* 探测窗无冲突才原子换址并发 ARP Announce，之后**只应答新地址**；
+* 两口并行争用同一地址时，把实收同址 Probe 判为争用（MAC 字典序裁决），
+  保证同一地址最多一口启用；
+* `POST /api/mgmt/arp-query` 让样例网管主机发 ARP 查询，接口返回**实收应答**；
+* `GET /api/mgmt/events` 审计逐帧事件，`POST /api/mgmt/reset` 恢复初始地址。
+
 ### 使用方式
 
 1. 在 `/docs` 打开 `POST /api/drills`，填写参数（或用默认值）后 **Execute**；
@@ -52,8 +79,23 @@ API_DESCRIPTION = """
 3. 结果中包含恢复耗时、恢复探测序号、恢复前丢失探测数、GARP 实发/到达/丢失数，
    以及完整事件流与每条探测的交换机路径，可逐项核对。
 
-自测脚本：`scripts/selftest.py`（覆盖正常换机、首份通告丢失、额度用尽后老化、始终无应答）。
+自测脚本：`scripts/selftest.py`（覆盖正常换机、首份通告丢失、额度用尽后老化、始终无应答）
+与 `scripts/selftest_mgmt.py`（覆盖成功改址、占用拒绝、两口并行/串行争用、ARP 查询、接口校验）。
 """
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # 管理 VLAN 在进程启动时建立自己的一组本机 UDP 端点，关闭时一并回收
+    fabric = MgmtFabric()
+    await fabric.start()
+    _app.state.mgmt_fabric = fabric
+    MGMT_FABRIC["fabric"] = fabric
+    try:
+        yield
+    finally:
+        await fabric.close()
+        MGMT_FABRIC.clear()
+
 
 app = FastAPI(
     title="虚拟网关换机断时长演练台",
@@ -63,11 +105,21 @@ app = FastAPI(
     # /docs 改为本地托管 Swagger UI 资源（app/static/swagger），离线环境也可打开
     docs_url=None,
     redoc_url=None,
+    lifespan=lifespan,
 )
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # 内存注册表：演练实例随进程存活；单次演练结束后 UDP 端点即关闭
 DRILLS: dict[str, DrillEngine] = {}
+# 管理 VLAN 单例（lifespan 启动后填充）
+MGMT_FABRIC: dict[str, MgmtFabric] = {}
+
+
+def get_mgmt_fabric() -> MgmtFabric:
+    fabric = MGMT_FABRIC.get("fabric")
+    if fabric is None:  # 极端情况下 lifespan 未跑（如测试直接挂载 app）
+        raise HTTPException(status_code=503, detail="管理 VLAN 尚未启动，请稍候重试")
+    return fabric
 
 
 @app.get("/docs", include_in_schema=False)
@@ -166,3 +218,71 @@ async def cancel_drill(drill_id: str) -> dict[str, object]:
         raise HTTPException(status_code=404, detail=f"未知演练 ID: {drill_id}")
     engine.request_cancel()
     return {"drill_id": drill_id, "cancel_requested": True, "status": engine.status}
+
+
+# --------------------------------------------------------------------------- #
+# 管理口改址（同一管理 VLAN 内两个样例管理口，ARP Probe/Announce 走本机 UDP）
+# --------------------------------------------------------------------------- #
+@app.get(
+    "/api/mgmt/ports",
+    response_model=list[MgmtPortOut],
+    tags=["mgmt"],
+    summary="列出两个样例管理口及其当前 IPv4/MAC/探测状态",
+)
+def mgmt_ports() -> list[MgmtPortOut]:
+    return get_mgmt_fabric().snapshot()
+
+
+@app.post(
+    "/api/mgmt/ports/{port_id}/change-address",
+    response_model=MgmtChangeResult,
+    tags=["mgmt"],
+    summary="管理口改址：先实发 ARP Probe 探测，无冲突才换址（有冲突返回对方 MAC）",
+)
+async def mgmt_change_address(port_id: str, req: MgmtChangeRequest) -> MgmtChangeResult:
+    fabric = get_mgmt_fabric()
+    try:
+        port = fabric.get_port(port_id)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"未知管理口 ID: {port_id}；可选：{', '.join(fabric.ports)}",
+        )
+    try:
+        return await fabric.change_address(port.port_id, req)
+    except MgmtBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post(
+    "/api/mgmt/arp-query",
+    response_model=MgmtArpQueryResult,
+    tags=["mgmt"],
+    summary="样例网管主机发 ARP 查询，接口返回实收应答（供网管核对当前地址）",
+)
+async def mgmt_arp_query(req: MgmtArpQueryRequest) -> MgmtArpQueryResult:
+    return await get_mgmt_fabric().nms_arp_query(req.target_ip, req.timeout_s)
+
+
+@app.get(
+    "/api/mgmt/events",
+    response_model=list[MgmtEventOut],
+    tags=["mgmt"],
+    summary="管理 VLAN 事件流（探测/冲突/争用/换址/查询逐帧可审计）",
+)
+def mgmt_events() -> list[MgmtEventOut]:
+    return get_mgmt_fabric().event_out()
+
+
+@app.post(
+    "/api/mgmt/reset",
+    response_model=MgmtResetResult,
+    tags=["mgmt"],
+    summary="两个管理口恢复初始 IPv4（MAC 不变），用于重复自测/演示",
+)
+async def mgmt_reset() -> MgmtResetResult:
+    fabric = get_mgmt_fabric()
+    try:
+        return await fabric.reset()
+    except MgmtBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc))

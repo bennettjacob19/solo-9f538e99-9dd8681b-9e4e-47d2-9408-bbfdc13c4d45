@@ -31,11 +31,14 @@ PY
       exit 1
     fi
   done
-  echo "[run_selftest] 在容器内执行自测..."
+  echo "[run_selftest] 在容器内执行换机演练自测..."
   docker compose exec -T app python scripts/selftest.py --base-url "${BASE_URL}"
+  echo "[run_selftest] 在容器内执行管理口改址自测..."
+  docker compose exec -T app python scripts/selftest_mgmt.py --base-url "${BASE_URL}"
 else
   echo "[run_selftest] 未检测到 docker compose；直接对 ${BASE_URL} 执行 HTTP 自测。"
   echo "            若服务未启动，请先运行："
   echo "            python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
   python3 scripts/selftest.py --base-url "${BASE_URL}"
+  python3 scripts/selftest_mgmt.py --base-url "${BASE_URL}"
 fi

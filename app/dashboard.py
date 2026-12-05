@@ -152,6 +152,46 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </table></div>
     </div>
   </section>
+
+  <section class="panel" style="grid-column:1 / -1;">
+    <h2>管理口改址（管理 VLAN 192.168.20.0/24 · ARP Probe/Announce 经本机 UDP 实发）</h2>
+    <div class="hint" style="margin:0 0 10px">
+      两口各有不同初始 IPv4/MAC；选一口填新地址，先实发 ARP Probe 探测，
+      探测窗内收到其他口以新地址为发送方 IPv4 的 ARP 帧即拒绝并返回对方 MAC；
+      无冲突才换址，之后只应答新地址，失败保留旧地址。也可两口并行争用同一地址。
+    </div>
+    <div class="row" style="align-items:flex-end">
+      <label class="f" style="min-width:150px"><span>管理口</span>
+        <select id="mgmtPort" style="width:100%;padding:7px 9px;border-radius:6px;border:1px solid var(--line);background:#0b1220;color:var(--txt)">
+          <option value="mgmt-a">mgmt-a</option>
+          <option value="mgmt-b">mgmt-b</option>
+        </select></label>
+      <label class="f" style="min-width:170px"><span>新 IPv4 地址 new_ip</span>
+        <input type="text" id="mgmtNewIp" value="192.168.20.21"></label>
+      <label class="f" style="min-width:110px"><span>Probe 份数</span>
+        <input type="number" id="mgmtProbeCount" value="3" min="1" max="10" step="1"></label>
+      <label class="f" style="min-width:130px"><span>探测间隔/观察窗(s)</span>
+        <input type="number" id="mgmtProbeInterval" value="0.2" min="0.05" max="2" step="0.05"></label>
+      <button class="primary" id="mgmtChangeBtn">▶ 发起改址</button>
+      <button id="mgmtResetBtn">恢复初始地址</button>
+    </div>
+    <div class="row" style="align-items:flex-end;margin-top:6px">
+      <label class="f" style="min-width:170px"><span>网管 ARP 查询目标 IP</span>
+        <input type="text" id="mgmtQueryIp" value="192.168.20.11"></label>
+      <button id="mgmtQueryBtn">发送 ARP 查询</button>
+      <button id="mgmtContendBtn" style="background:#7c2d12">两口并行争用同一地址</button>
+    </div>
+    <div id="mgmtMsg" class="hint" style="margin-top:10px">管理口状态见下表；改址/查询结果将显示在这里。</div>
+    <div class="scroll" style="margin-top:10px"><table>
+      <thead><tr><th>端口</th><th>MAC</th><th>当前 IPv4</th><th>初始 IPv4</th><th>状态</th><th>最近换址</th></tr></thead>
+      <tbody id="mgmtPortsBody"></tbody>
+    </table></div>
+    <div class="scroll" style="margin-top:10px;max-height:260px"><table>
+      <thead><tr><th style="width:64px">t(s)</th><th style="width:90px">级别</th>
+        <th style="width:230px">事件</th><th>详情</th></tr></thead>
+      <tbody id="mgmtEventsBody"></tbody>
+    </table></div>
+  </section>
 </main>
 
 <script>
@@ -279,6 +319,104 @@ document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click
   document.querySelectorAll(".tabpane").forEach(p => p.classList.add("hidden"));
   document.getElementById("tab-" + b.dataset.tab).classList.remove("hidden");
 }));
+
+// ---------------- 管理口改址面板 ----------------
+function mgmtMsg(text, bad){
+  const el = document.getElementById("mgmtMsg");
+  el.textContent = text;
+  el.style.color = bad ? "var(--bad)" : "var(--mut)";
+}
+async function mgmtFetch(path, options){
+  const r = await fetch(path, options);
+  const body = await r.json().catch(() => ({}));
+  return { status: r.status, body };
+}
+async function refreshMgmt(){
+  try {
+    const { body: ports } = await mgmtFetch("/api/mgmt/ports");
+    document.getElementById("mgmtPortsBody").innerHTML = (ports || []).map(p =>
+      '<tr><td class="mono">' + esc(p.port_id) + ' <span class="tag">' + esc(p.label) + '</span></td>' +
+      '<td class="mono">' + esc(p.mac) + '</td>' +
+      '<td class="mono" style="color:var(--accent)">' + esc(p.current_ip) + '</td>' +
+      '<td class="mono muted">' + esc(p.initial_ip) + '</td>' +
+      '<td>' + (p.state === "probing" ? '<span class="badge running">probing</span>'
+                                      : '<span class="muted">idle</span>') + '</td>' +
+      '<td class="mono muted">' + esc(p.last_change_at ? p.last_change_at.replace("T"," ").slice(0,19) : "—") +
+      (p.last_change_from ? ' <span class="tag">from ' + esc(p.last_change_from) + '</span>' : '') + '</td></tr>').join("");
+    const { body: events } = await mgmtFetch("/api/mgmt/events");
+    document.getElementById("mgmtEventsBody").innerHTML = (events || []).slice(-120).reverse().map(e =>
+      '<tr><td class="mono muted">' + e.t_s.toFixed(2) + '</td>' +
+      '<td class="lv-' + esc(e.level) + '">' + esc(e.level) + '</td>' +
+      '<td class="mono">' + esc(e.event) + '</td>' +
+      '<td><pre class="detail mono muted">' + esc(fmtDetail(e.detail)) + '</pre></td></tr>').join("");
+  } catch(e){ /* 轮询容错 */ }
+}
+async function mgmtChange(portId, newIp){
+  const payload = {
+    new_ip: newIp,
+    probe_count: parseInt(document.getElementById("mgmtProbeCount").value, 10),
+    probe_interval_s: parseFloat(document.getElementById("mgmtProbeInterval").value)
+  };
+  const { status, body } = await mgmtFetch("/api/mgmt/ports/" + portId + "/change-address", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+  });
+  if (status === 409) { mgmtMsg("该口正在改址（409）：" + (body.detail || ""), true); return; }
+  if (status >= 400) { mgmtMsg("请求被拒绝 (" + status + ")：" + JSON.stringify(body), true); return; }
+  if (body.success) {
+    mgmtMsg("✅ " + body.message + "（Probe " + body.probes_sent + " 份，观察窗 " +
+            body.probe_window_s + "s，Announce " + body.announces_sent + " 份）");
+  } else {
+    mgmtMsg("⛔ " + body.message + "｜冲突方 MAC=" + body.conflict_mac +
+            (body.conflict_port_id ? "（" + body.conflict_port_id + "）" : ""), true);
+  }
+  refreshMgmt();
+}
+document.getElementById("mgmtChangeBtn").addEventListener("click", () => {
+  const portId = document.getElementById("mgmtPort").value;
+  const newIp = document.getElementById("mgmtNewIp").value.trim();
+  mgmtMsg("正在通过本机 UDP 实发 ARP Probe ...");
+  mgmtChange(portId, newIp);
+});
+document.getElementById("mgmtResetBtn").addEventListener("click", async () => {
+  const { body } = await mgmtFetch("/api/mgmt/reset", {method: "POST"});
+  mgmtMsg(body.message || "已恢复初始地址");
+  refreshMgmt();
+});
+document.getElementById("mgmtQueryBtn").addEventListener("click", async () => {
+  const target = document.getElementById("mgmtQueryIp").value.trim();
+  const { body } = await mgmtFetch("/api/mgmt/arp-query", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({target_ip: target, timeout_s: 0.8})
+  });
+  if (body.answered) {
+    mgmtMsg("📡 " + body.message + "，应答四元组 SHA=" + body.reply.sender_mac +
+            " SPA=" + body.reply.sender_ip + " THA=" + body.reply.target_mac +
+            " TPA=" + body.reply.target_ip + "（耗时 " + body.elapsed_s + "s）");
+  } else {
+    mgmtMsg("⏱ " + body.message, true);
+  }
+  refreshMgmt();
+});
+document.getElementById("mgmtContendBtn").addEventListener("click", async () => {
+  const target = document.getElementById("mgmtNewIp").value.trim();
+  mgmtMsg("两口并行探测 " + target + "，等待争用裁决 ...");
+  const [ra, rb] = await Promise.all([
+    mgmtFetch("/api/mgmt/ports/mgmt-a/change-address", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({new_ip: target, probe_count: 5, probe_interval_s: 0.2})}),
+    mgmtFetch("/api/mgmt/ports/mgmt-b/change-address", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({new_ip: target, probe_count: 5, probe_interval_s: 0.2})})
+  ]);
+  const win = [ra.body, rb.body].find(r => r.success);
+  const lose = [ra.body, rb.body].find(r => !r.success);
+  mgmtMsg("争用结果：胜方 " + win.port_id + " 启用 " + win.current_ip +
+          "；败方 " + lose.port_id + " 拒绝并报告竞争 MAC=" + lose.conflict_mac,
+          false);
+  refreshMgmt();
+});
+refreshMgmt();
+setInterval(refreshMgmt, 1500);
 loadDefaults();
 </script>
 </body>

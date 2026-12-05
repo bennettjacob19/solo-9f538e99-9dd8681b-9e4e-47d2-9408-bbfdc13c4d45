@@ -1,0 +1,83 @@
+==============================================================================
+管理口改址（ARP Probe/Announce）演练 · 自测
+模式: inprocess
+==============================================================================
+
+== 场景0 ARP Probe 帧逐字节核对与初始身份 ==
+
+== 场景1 成功改址（无冲突 → 换址 → 只应答新地址） ==
+
+== 场景2 占用拒绝（B 抢占 A 已启用的地址，返回对方 MAC，保留旧地址） ==
+
+== 场景3a 两口并行争用同一空闲地址（实收同址 Probe 判争用） ==
+
+== 场景3b 先后探测同一地址（串行：后者拒绝并返回先启用者 MAC） ==
+
+== 场景4 样例网管主机 ARP 查询（实收应答核对当前地址） ==
+
+== 场景5 接口校验（422 非法地址 / 404 未知口 / 409 同口并发） ==
+  [PASS] ARP Probe 以太网帧长度为 14+28=42 字节
+  [PASS] 以太网目的 MAC 为广播 ff:ff:ff:ff:ff:ff
+  [PASS] 以太网源 MAC 为发起口真实 MAC
+  [PASS] ethertype=0x0806(ARP)
+  [PASS] ARP 操作码=1(Request)
+  [PASS] SHA=发起口 MAC
+  [PASS] SPA=0.0.0.0（RFC 5227 Probe 不暴露当前地址）
+  [PASS] THA=00:00:00:00:00:00
+  [PASS] TPA=拟启用的新地址
+  [PASS] ARP Announce/GARP 的 SPA=TPA=本机地址
+  [PASS] 同一 VLAN 内有两个样例管理口
+  [PASS] 管理口 A 初始 MAC/IP 正确
+  [PASS] 管理口 B 初始 MAC/IP 正确且与 A 不同
+  [PASS] 两口初始 IPv4 与 MAC 均不同
+  [PASS] 两口初始均为 idle
+  [PASS] 改址返回 success=true
+  [PASS] 旧地址记录正确且当前地址已切换为新地址
+  [PASS] 实发 3 份 ARP Probe
+  [PASS] 探测窗真实等待（>=2 个间隔）
+  [PASS] 换址后实发 2 份 ARP Announce 且无冲突 MAC
+  [PASS] 网管查询新地址：实收 A 的应答（新 IP + A 的 MAC）
+  [PASS] 网管查询旧地址：无应答（换址后不再应答旧地址）
+  [PASS] 换址后端口快照为新地址且回到 idle
+  [PASS] 未参与改址的 B 口地址不变
+  [PASS] 事件流含承载 ARP Probe 的实发记录（SPA=0.0.0.0, TPA=新地址）
+  [PASS] 事件流含 mgmt_address_committed 换址提交记录
+  [PASS] 事件流含换址后的 ARP Announce 实发记录
+  [PASS] 前置：A 已启用 192.168.20.21
+  [PASS] B 改址被拒绝 success=false
+  [PASS] 拒绝结果返回占用方 MAC（A 的 MAC）
+  [PASS] 可识别冲突方端口 mgmt-a
+  [PASS] 失败后 B 保留旧地址 192.168.20.12
+  [PASS] 拒绝前确实实发过 Probe，且失败不发 Announce
+  [PASS] B 旧地址仍正常应答（等候/失败期间继续应答旧地址）
+  [PASS] 被争用地址仍只由 A 应答：同一地址最多一口启用
+  [PASS] 事件流含探测窗内以新地址为发送方 IPv4 的冲突检测事件
+  [PASS] 事件流含 mgmt_change_rejected_conflict 拒绝记录
+  [PASS] 事件流含现占用者 A 的防御性无偿 ARP（mgmt_defend_announce）
+  [PASS] 并行争用恰好一口成功、一口拒绝
+  [PASS] 胜方 mgmt-a 启用目标地址
+  [PASS] 败方返回竞争口 MAC/端口
+  [PASS] 败方未占用目标地址（保留旧地址）
+  [PASS] MAC 字典序裁决确定性：MAC 较小的 A 获胜
+  [PASS] 同一地址最终最多一口启用
+  [PASS] 两口都记录了实收同址 Probe 的争用裁决事件
+  [PASS] B 先成功启用 .44
+  [PASS] A 后探测同址被拒绝，并返回 B 的 MAC
+  [PASS] A 失败后保留旧地址
+  [PASS] 串行争用后地址归属唯一
+  [PASS] 查询 A 初始地址收到 ARP Reply(opcode=2)
+  [PASS] 应答四元组（SHA/SPA/THA/TPA）逐字段正确
+  [PASS] 查询 B 初始地址返回 B 的 MAC
+  [PASS] 查询无人使用的地址：明确无应答而非伪造结果
+  [PASS] 改址后查询新地址返回 A 的 MAC
+  [PASS] 改址后查询旧地址无应答
+  [PASS] 非管理 VLAN 地址返回 422
+  [PASS] 子网网络地址返回 422
+  [PASS] 非法 IP 字符串返回 422
+  [PASS] 未知管理口返回 404
+  [PASS] 同口第一个改址请求正常处理
+  [PASS] 同口并发第二个请求返回 409 MgmtBusy
+
+==============================================================================
+管理口改址自测汇总：断言 61 条，通过 61 条，失败 0 条
+自测结果: ✅ 全部通过

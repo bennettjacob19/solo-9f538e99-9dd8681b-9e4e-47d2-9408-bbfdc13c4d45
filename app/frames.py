@@ -21,6 +21,7 @@ ETH_P_ARP = 0x0806
 
 BROADCAST_MAC = b"\xff\xff\xff\xff\xff\xff"
 ZERO_MAC = b"\x00\x00\x00\x00\x00\x00"
+ZERO_IP = b"\x00\x00\x00\x00"
 
 ICMP_ECHO_REPLY = 0
 ICMP_ECHO_REQUEST = 8
@@ -238,6 +239,18 @@ def build_arp_request_frame(sender_mac: str, sender_ip: str,
     return build_ethernet(
         BROADCAST_MAC, sm, ETH_P_ARP,
         build_arp(ARP_OP_REQUEST, sm, str_ip(sender_ip), ZERO_MAC, str_ip(target_ip)),
+    )
+
+
+def build_arp_probe_frame(sender_mac: bytes, target_ip: bytes) -> bytes:
+    """RFC 5227 ARP Probe：ARP Request，发送方 IPv4=0.0.0.0（SPA 置零），
+    发送方硬件地址=本口真实 MAC，目标协议地址=拟启用的新地址（TPA）。
+
+    探测帧不暴露当前地址，用于改址前在 VLAN 内确认新地址无人使用。
+    """
+    return build_ethernet(
+        BROADCAST_MAC, sender_mac, ETH_P_ARP,
+        build_arp(ARP_OP_REQUEST, sender_mac, ZERO_IP, ZERO_MAC, target_ip),
     )
 
 

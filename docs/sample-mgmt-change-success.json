@@ -1,0 +1,1 @@
+{"port_id":"mgmt-a","success":true,"old_ip":"192.168.20.11","requested_ip":"192.168.20.21","current_ip":"192.168.20.21","state":"idle","conflict_mac":null,"conflict_port_id":null,"conflict_reason":null,"probes_sent":3,"probe_window_s":0.5998,"announces_sent":2,"event_log_url":"/api/mgmt/events","message":"改址成功：管理口 A 已从 192.168.20.11 切换到 192.168.20.21，探测窗内无冲突"}

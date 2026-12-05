@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from datetime import datetime
 from typing import Any, Optional
 
@@ -181,3 +182,142 @@ class DrillResult(BaseModel):
     mac_table: list[MacEntryOut] = Field(default_factory=list)
     events: list[EventOut] = Field(default_factory=list)
     probes: list[ProbeRecordOut] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+# 管理口改址（RFC 5227 风格 ARP Probe/Announce，经本机 UDP 实发以太网帧）
+# --------------------------------------------------------------------------- #
+MGMT_SUBNET = ipaddress.ip_network("192.168.20.0/24")
+
+
+class MgmtChangeRequest(BaseModel):
+    new_ip: str = Field(
+        title="拟改的新 IPv4 地址",
+        description="管理口拟启用的新地址，必须在管理 VLAN 子网 192.168.20.0/24 内"
+                    "且不是网络地址/广播地址。改址前先按 RFC 5227 发送 ARP Probe 探测。",
+        json_schema_extra={"example": "192.168.20.21"},
+    )
+    probe_count: int = Field(
+        default=3, ge=1, le=10,
+        title="ARP Probe 份数",
+        description="探测窗内发出的 ARP Probe 数量；每发出一份后等候 probe_interval_s 观察冲突。",
+        json_schema_extra={"example": 3},
+    )
+    probe_interval_s: float = Field(
+        default=0.2, gt=0, le=2.0,
+        title="探测间隔/观察窗(秒)",
+        description="相邻 Probe 的间隔，也是每份 Probe 之后的冲突观察窗；"
+                    "窗口内收到以新地址为发送方 IPv4 的 ARP 帧即判定冲突并拒绝改址。",
+        json_schema_extra={"example": 0.2},
+    )
+    announce_count: int = Field(
+        default=2, ge=1, le=5,
+        title="改址成功后的无偿 ARP 通告份数",
+        description="探测窗无冲突、正式换址后发出的 ARP Announce（SPA=TPA=新地址）份数。",
+        json_schema_extra={"example": 2},
+    )
+
+    @model_validator(mode="after")
+    def _validate_new_ip(self) -> "MgmtChangeRequest":
+        try:
+            addr = ipaddress.ip_address(self.new_ip)
+        except ValueError as exc:
+            raise ValueError(f"非法 IPv4 地址: {self.new_ip!r}") from exc
+        if addr.version != 4:
+            raise ValueError("管理口只支持 IPv4 地址")
+        if addr not in MGMT_SUBNET or addr in (MGMT_SUBNET.network_address, MGMT_SUBNET.broadcast_address):
+            raise ValueError(
+                f"新地址 {self.new_ip} 必须是管理 VLAN 子网 {MGMT_SUBNET} 内的可用主机地址"
+            )
+        return self
+
+
+class MgmtPortOut(BaseModel):
+    port_id: str = Field(description="管理口 ID（改址入口选择用），如 mgmt-a / mgmt-b")
+    label: str = Field(description="中文标签")
+    mac: str = Field(description="该口固定的样例 MAC（两口不同，改址不变）")
+    current_ip: str = Field(description="当前应答的 IPv4 地址；改址成功后为新地址，失败保留旧地址")
+    initial_ip: str = Field(description="初始 IPv4 地址")
+    state: str = Field(description="idle=空闲；probing=正在探测改址（期间继续应答旧地址）")
+    last_change_at: Optional[str] = Field(
+        default=None, description="最近一次成功换址的 UTC 时间戳；从未成功为 null"
+    )
+    last_change_from: Optional[str] = Field(default=None, description="最近一次换址前的旧地址")
+
+
+class MgmtChangeResult(BaseModel):
+    port_id: str
+    success: bool = Field(description="true=探测窗无冲突已换址；false=检测到冲突，保留旧地址")
+    old_ip: str = Field(description="发起改址时该口的地址（失败后仍为当前地址）")
+    requested_ip: str
+    current_ip: str = Field(description="处理结束后该口实际地址")
+    state: str
+    conflict_mac: Optional[str] = Field(
+        default=None,
+        description="拒绝原因对应的对方 MAC：收到以新地址为发送方 IPv4 的 ARP 帧时为对方发送方 MAC；"
+                    "两口并行争用同一新地址时为竞争口 MAC。成功时为 null。",
+    )
+    conflict_port_id: Optional[str] = Field(
+        default=None, description="冲突方可识别为样例管理口时的端口 ID，否则 null"
+    )
+    conflict_reason: Optional[str] = Field(default=None, description="冲突的中文说明")
+    probes_sent: int = Field(description="实际发出的 ARP Probe 份数")
+    probe_window_s: float = Field(description="实际经过的探测观察窗总时长（秒）")
+    announces_sent: int = Field(description="换址成功后实际发出的 ARP Announce 份数")
+    event_log_url: str = Field(default="/api/mgmt/events", description="管理 VLAN 事件流查询路径")
+    message: str
+
+
+class MgmtArpQueryRequest(BaseModel):
+    target_ip: str = Field(
+        title="要查询的 IPv4 地址",
+        description="样例主机在管理 VLAN 内广播 ARP Request 查询该地址，接口返回实收应答。",
+        json_schema_extra={"example": "192.168.20.11"},
+    )
+    timeout_s: float = Field(
+        default=1.0, gt=0, le=5.0,
+        title="等待应答超时(秒)",
+        json_schema_extra={"example": 1.0},
+    )
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> "MgmtArpQueryRequest":
+        try:
+            addr = ipaddress.ip_address(self.target_ip)
+        except ValueError as exc:
+            raise ValueError(f"非法 IPv4 地址: {self.target_ip!r}") from exc
+        if addr.version != 4:
+            raise ValueError("只支持 IPv4 查询")
+        return self
+
+
+class MgmtArpReplyOut(BaseModel):
+    sender_mac: str
+    sender_ip: str
+    target_mac: str
+    target_ip: str
+    opcode: int = Field(description="ARP 操作码，应答固定为 2")
+
+
+class MgmtArpQueryResult(BaseModel):
+    target_ip: str
+    answered: bool = Field(description="超时前是否实收到匹配的 ARP Reply")
+    reply: Optional[MgmtArpReplyOut] = Field(
+        default=None, description="实收应答逐字段解析；无应答为 null"
+    )
+    reply_count: int = Field(description="观察窗内实收的匹配应答总数")
+    elapsed_s: float
+    message: str
+
+
+class MgmtEventOut(BaseModel):
+    t_s: float = Field(description="相对管理 VLAN 建立时刻的秒数")
+    level: str
+    event: str
+    detail: dict[str, Any] = Field(default_factory=dict)
+
+
+class MgmtResetResult(BaseModel):
+    reset: bool
+    ports: list[MgmtPortOut]
+    message: str
